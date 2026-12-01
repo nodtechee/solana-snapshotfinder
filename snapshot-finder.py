@@ -114,32 +114,48 @@ def convert_size(size_bytes):
 
 
 def measure_speed(url: str, measure_time: int) -> float:
+    # Returns the median download speed in bytes per second, or 0 if the node failed.
+    # Any error here must only skip this node, not abort the whole search.
     logging.debug('measure_speed()')
     url = f'http://{url}/snapshot.tar.bz2'
-    r = requests.get(url, stream=True, timeout=measure_time+2)
-    r.raise_for_status()
-    start_time = time.monotonic_ns()
-    last_time = start_time
-    loaded = 0
+    total_loaded = 0
     speeds = []
-    for chunk in r.iter_content(chunk_size=81920):
-        curtime = time.monotonic_ns()
-
-        worktime = (curtime - start_time) / 1000000000
-        if worktime >= measure_time:
-            break
-
-        delta = (curtime - last_time) / 1000000000
-        loaded += len(chunk)
-        if delta > 1:
-            estimated_bytes_per_second = loaded * (1 / delta)
-            # print(f'{len(chunk)}:{delta} : {estimated_bytes_per_second}')
-            speeds.append(estimated_bytes_per_second)
-
-            last_time = curtime
+    start_time = time.monotonic_ns()
+    try:
+        with requests.get(url, stream=True, timeout=measure_time+2) as r:
+            r.raise_for_status()
+            start_time = time.monotonic_ns()
+            last_time = start_time
             loaded = 0
+            for chunk in r.iter_content(chunk_size=81920):
+                curtime = time.monotonic_ns()
 
-    return statistics.median(speeds)
+                worktime = (curtime - start_time) / 1000000000
+                if worktime >= measure_time:
+                    break
+
+                delta = (curtime - last_time) / 1000000000
+                loaded += len(chunk)
+                total_loaded += len(chunk)
+                if delta > 1:
+                    estimated_bytes_per_second = loaded * (1 / delta)
+                    speeds.append(estimated_bytes_per_second)
+
+                    last_time = curtime
+                    loaded = 0
+
+    except Exception as speedErr:
+        logger.info(f'Speed measurement failed for {url}: {speedErr}')
+        return 0
+
+    if speeds:
+        return statistics.median(speeds)
+
+    # the stream ended or stalled before a full one-second sample was collected
+    elapsed = (time.monotonic_ns() - start_time) / 1000000000
+    if total_loaded > 0 and elapsed > 0:
+        return total_loaded / elapsed
+    return 0
 
 
 def do_request(url_: str, method_: str = 'GET', data_: str = '', timeout_: int = 3,
@@ -334,11 +350,22 @@ def download(url: str):
               stdout=subprocess.PIPE,
               universal_newlines=True)
 
+        if process.returncode != 0:
+            # wget failed (connection dropped, server error, ...): never keep a partial archive
+            logger.error(f'wget failed with exit code {process.returncode} for {url} --> removing {temp_fname}')
+            if os.path.exists(temp_fname):
+                os.remove(temp_fname)
+            return False
+
         logger.info(f'Rename the downloaded file {temp_fname} --> {fname}')
         os.rename(temp_fname, f'{SNAPSHOT_PATH}/{fname}')
+        return True
 
     except Exception as unknwErr:
         logger.error(f'Exception in download() func. Make sure wget is installed\n{unknwErr}')
+        if os.path.exists(temp_fname):
+            os.remove(temp_fname)
+        return False
 
 
 def main_worker():
@@ -391,9 +418,16 @@ def main_worker():
         best_snapshot_node = {}
         num_of_rpc_to_check = 15
 
+        num_of_rpc_checked = 0
+
         rpc_nodes_inc_sorted = []
         logger.info("TRYING TO DOWNLOADING FILES")
         for i, rpc_node in enumerate(json_data["rpc_nodes"], start=1):
+            if num_of_rpc_checked >= num_of_rpc_to_check:
+                logger.info(f'The limit on the number of RPC nodes from'
+                f' which we measure the speed has been reached {num_of_rpc_to_check=}\n')
+                break
+
             # filter blacklisted snapshots
             if BLACKLIST != ['']:
                 if any(i in str(rpc_node["files_to_download"]) for i in BLACKLIST):
@@ -405,6 +439,7 @@ def main_worker():
                 logger.info(f'Rpc node already in unsuitable list --> skip {rpc_node["snapshot_address"]}')
                 continue
 
+            num_of_rpc_checked += 1
             down_speed_bytes = measure_speed(url=rpc_node["snapshot_address"], measure_time=SPEED_MEASURE_TIME_SEC)
             down_speed_mb = convert_size(down_speed_bytes)
             if down_speed_bytes < MIN_DOWNLOAD_SPEED_MB * 1e6:
@@ -412,8 +447,9 @@ def main_worker():
                 unsuitable_servers.add(rpc_node["snapshot_address"])
                 continue
 
-            elif down_speed_bytes >= MIN_DOWNLOAD_SPEED_MB * 1e6:
+            else:
                 logger.info(f'Suitable snapshot server found: {rpc_node=} {down_speed_mb=}')
+                all_downloaded = True
                 for path in reversed(rpc_node["files_to_download"]):
                     # do not download full snapshot if it already exists locally
                     if str(path).startswith("/snapshot-"):
@@ -432,29 +468,30 @@ def main_worker():
                     else:
                         best_snapshot_node = f'http://{rpc_node["snapshot_address"]}{path}'
                     logger.info(f'Downloading {best_snapshot_node} snapshot to {SNAPSHOT_PATH}')
-                    download(url=best_snapshot_node)
-                return 0
+                    if not download(url=best_snapshot_node):
+                        all_downloaded = False
+                        break
+                    # the full snapshot is now on disk: other nodes with the same base need only the incremental one
+                    if str(path).startswith("/snapshot-"):
+                        FULL_LOCAL_SNAP_SLOT = path.split("-")[1]
 
-            elif i > num_of_rpc_to_check:
-                logger.info(f'The limit on the number of RPC nodes from'
-                ' which we measure the speed has been reached {num_of_rpc_to_check=}\n')
-                break
+                if all_downloaded:
+                    return 0
 
-            else:
-                logger.info(f'{down_speed_mb=} < {MIN_DOWNLOAD_SPEED_MB=}')
+                logger.error(f'Download from {rpc_node["snapshot_address"]} failed --> trying the next node')
+                unsuitable_servers.add(rpc_node["snapshot_address"])
 
-        if best_snapshot_node is {}:
-            logger.error(f'No snapshot nodes were found matching the given parameters:{args.min_download_speed=}'
-                  f'\nTry restarting the script with --with_private_rpc'
-                  f'RETRY #{NUM_OF_ATTEMPTS}\\{NUM_OF_MAX_ATTEMPTS}')
-            return 1
-
+        logger.error(f'No snapshot was downloaded with the given parameters: {args.min_download_speed=}'
+              f'\nTry restarting the script with --with_private_rpc'
+              f' RETRY #{NUM_OF_ATTEMPTS}\\{NUM_OF_MAX_ATTEMPTS}')
+        return 1
 
 
     except KeyboardInterrupt:
         sys.exit('\nKeyboardInterrupt - ctrl + c')
 
-    except:
+    except Exception:
+        logger.exception('Unexpected error in main_worker()')
         return 1
 
 
