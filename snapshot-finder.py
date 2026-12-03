@@ -1,4 +1,5 @@
 import os
+import re
 import glob
 import requests
 import time
@@ -315,6 +316,12 @@ def get_snapshot_slot(rpc_address: str):
         return None
 
 
+def incremental_only(rpc_node: dict) -> bool:
+    # True if the node offers just an incremental snapshot on top of the local full snapshot
+    files = rpc_node["files_to_download"]
+    return len(files) == 1 and 'incremental' in str(files[0])
+
+
 def download(url: str):
     fname = url[url.rfind('/'):].replace("/", "")
     temp_fname = f'{SNAPSHOT_PATH}/tmp-{fname}'
@@ -378,18 +385,25 @@ def main_worker():
 
         # Search for full local snapshots.
         # If such a snapshot is found and it is not too old, then the script will try to find and download an incremental snapshot
-        FULL_LOCAL_SNAPSHOTS = glob.glob(f'{SNAPSHOT_PATH}/snapshot-*tar*')
+        # The slot is kept as int: it is compared with the int slot taken from the node's incremental snapshot name.
+        FULL_LOCAL_SNAPSHOTS = []
+        for local_path in glob.glob(f'{SNAPSHOT_PATH}/snapshot-*tar*'):
+            m = re.match(r'^snapshot-(\d+)-', os.path.basename(local_path))
+            if m:
+                FULL_LOCAL_SNAPSHOTS.append((int(m.group(1)), local_path))
         if len(FULL_LOCAL_SNAPSHOTS) > 0:
             FULL_LOCAL_SNAPSHOTS.sort(reverse=True)
-            FULL_LOCAL_SNAP_SLOT = FULL_LOCAL_SNAPSHOTS[0].replace(SNAPSHOT_PATH, "").split("-")[1]
-            logger.info(f'Found full local snapshot {FULL_LOCAL_SNAPSHOTS[0]} | {FULL_LOCAL_SNAP_SLOT=}')
+            FULL_LOCAL_SNAP_SLOT, full_local_path = FULL_LOCAL_SNAPSHOTS[0]
+            logger.info(f'Found full local snapshot {full_local_path} | {FULL_LOCAL_SNAP_SLOT=}')
 
         else:
             logger.info(f'Can\'t find any full local snapshots in this path {SNAPSHOT_PATH} --> the search will be carried out on full snapshots')
 
         print(f'Searching information about snapshots on all found RPCs')
-        pool = ThreadPool()
+        pool = ThreadPool(max(1, min(THREADS_COUNT, len(rpc_nodes))))
         pool.map(get_snapshot_slot, rpc_nodes)
+        pool.close()
+        pool.join()
         logger.info(f'Found suitable RPCs: {len(json_data["rpc_nodes"])}')
         logger.info(f'The following information shows for what reason and how many RPCs were skipped.'
         f'Timeout most probably mean, that node RPC port does not respond (port is closed)\n'
@@ -401,7 +415,8 @@ def main_worker():
             sys.exit()
 
         # sort list of rpc node by SORT_ORDER (latency)
-        rpc_nodes_sorted = sorted(json_data["rpc_nodes"], key=lambda k: k[SORT_ORDER])
+        # nodes whose incremental snapshot fits the local full snapshot come first: only the incremental file is downloaded
+        rpc_nodes_sorted = sorted(json_data["rpc_nodes"], key=lambda k: (not incremental_only(k), k[SORT_ORDER]))
 
         json_data.update({
             "last_update_at": time.time(),
@@ -453,7 +468,7 @@ def main_worker():
                 for path in reversed(rpc_node["files_to_download"]):
                     # do not download full snapshot if it already exists locally
                     if str(path).startswith("/snapshot-"):
-                        full_snap_slot__ = path.split("-")[1]
+                        full_snap_slot__ = int(path.split("-")[1])
                         if full_snap_slot__ == FULL_LOCAL_SNAP_SLOT:
                             continue
 
@@ -473,7 +488,7 @@ def main_worker():
                         break
                     # the full snapshot is now on disk: other nodes with the same base need only the incremental one
                     if str(path).startswith("/snapshot-"):
-                        FULL_LOCAL_SNAP_SLOT = path.split("-")[1]
+                        FULL_LOCAL_SNAP_SLOT = int(path.split("-")[1])
 
                 if all_downloaded:
                     return 0
