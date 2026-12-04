@@ -1,6 +1,19 @@
 # solana-snapshot-finder
 Automatic search and download of snapshots for Solana  
 
+This repository is based on [c29r3/solana-snapshot-finder](https://github.com/c29r3/solana-snapshot-finder) 0.3.9 and keeps its command line options. Version 0.4.0 fixes the following:
+
+* A download interrupted by `wget` is no longer renamed into a snapshot archive: the temporary file is removed and the next node is tried.
+* An error while measuring the speed of one node (timeout, HTTP error, dropped connection) skips only that node instead of aborting the whole pass.
+* The limit of 15 nodes for the speed test works.
+* `--threads-count` is used for the scan (before, the number of threads was the number of CPU cores).
+* A local full snapshot is recognised: nodes with an incremental snapshot for that base are tried first, and only the incremental archive is downloaded.
+* The full and the incremental snapshot are checked to be a pair (the incremental base slot equals the full snapshot slot), also when the node is asked again right before the download.
+* For the incremental-only case the speed is measured on the incremental archive; if the whole file arrives during the speed test, the node is accepted.
+* Every attempt builds the node list from scratch, `--num_of_retries` attempts are really made, and the exit code is 1 when no snapshot was downloaded (0 only after a successful download).
+
+After the download start the validator with `--no-snapshot-fetch`, otherwise it may decide that the local snapshot is too old (`--maximum-local-snapshot-age`, 2500 slots by default) and look for another one.
+
 Also check online public RPC finder - https://solana.rpc-finder.com/
 
 ## Navigation  
@@ -70,13 +83,7 @@ options:
 ### Without docker   
 Install requirements  
 ```bash
-sudo apt-get update \
-&& sudo apt-get install python3-venv git -y \
-&& git clone https://github.com/c29r3/solana-snapshot-finder.git \
-&& cd solana-snapshot-finder \
-&& python3 -m venv venv \
-&& source ./venv/bin/activate \
-&& pip3 install -r requirements.txt
+sudo apt-get update && sudo apt-get install python3-venv git wget -y && git clone https://github.com/nodtechee/solana-snapshotfinder.git && cd solana-snapshotfinder && python3 -m venv venv && source ./venv/bin/activate && pip3 install -r requirements.txt
 ```
 
 Start script  
@@ -92,27 +99,21 @@ python3 snapshot-finder.py --snapshot_path $HOME/solana/validator-ledger -r http
 ``` 
 
 ### Run via docker  
+The image is built from this repository (the `c29r3/solana-snapshot-finder` image on Docker Hub does not contain these fixes).  
+```bash
+sudo docker build -t solana-snapshotfinder https://github.com/nodtechee/solana-snapshotfinder.git
+```
+
 Mainnet  
 ```bash
-sudo docker pull c29r3/solana-snapshot-finder:latest; \
-sudo docker run -it --rm \
--v ~/solana/validator-ledger:/solana/snapshot \
---user $(id -u):$(id -g) \
-c29r3/solana-snapshot-finder:latest \
---snapshot_path /solana/snapshot
+sudo docker run -it --rm -v ~/solana/validator-ledger:/solana/snapshot --user $(id -u):$(id -g) solana-snapshotfinder --snapshot_path /solana/snapshot
 ```
-*`~/solana/validator-ledger` - path to validator-ledger, where snapshots stored*
+*`~/solana/validator-ledger` - path to validator-ledger, where snapshots stored. `--user` must be able to write there: if the ledger directory belongs to root with mode 700, run as root (`--user 0:0`).*
 
 TdS  
 ```bash
-sudo docker pull c29r3/solana-snapshot-finder:latest; \
-sudo docker run -it --rm \
--v ~/solana/validator-ledger:/solana/snapshot \
---user $(id -u):$(id -g) \
-c29r3/solana-snapshot-finder:latest \
---snapshot_path /solana/snapshot \
--r http://api.testnet.solana.com
+sudo docker run -it --rm -v ~/solana/validator-ledger:/solana/snapshot --user $(id -u):$(id -g) solana-snapshotfinder --snapshot_path /solana/snapshot -r http://api.testnet.solana.com
 ```
 
 ## Update  
-`sudo docker pull c29r3/solana-snapshot-finder:latest`
+Run the `docker build` command above again, or `git pull` in the cloned directory.
