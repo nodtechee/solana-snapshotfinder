@@ -12,6 +12,19 @@ This repository is based on [c29r3/solana-snapshot-finder](https://github.com/c2
 * For the incremental-only case the speed is measured on the incremental archive; if the whole file arrives during the speed test, the node is accepted.
 * Every attempt builds the node list from scratch, `--num_of_retries` attempts are really made, and the exit code is 1 when no snapshot was downloaded (0 only after a successful download).
 
+Version 0.4.1:
+
+* `--slot` accepts only a snapshot exactly at that slot (before, a newer one also passed), and the checked file is downloaded without asking the node again.
+* If the incremental snapshot of a node does not fit or its request fails, the full snapshot of the same node is still checked.
+* A node that failed in one attempt is checked again in the next attempt (`--ip_blacklist` still excludes nodes for the whole run).
+* Only non-empty files named `snapshot-<slot>-<hash>.tar.<zst|lz4|bz2|gz>` count as a local full snapshot; the list is rebuilt on every attempt.
+* `wget` gives up on a stalled node after 60 seconds without data and 3 tries (the defaults were 900 seconds and 20 tries; Agave nodes do not resume downloads, so every try starts from the beginning). Each run uses its own temporary file name.
+* `--snapshot_path` is created if it does not exist; if it is not writable the script stops at once with a clear message (exit code 1). If the log file cannot be opened, the log goes to stdout only.
+* `--num_of_retries` must be 1 or more, `--sort_order` accepts only `latency` or `slots_diff`.
+* The progress bar is closed explicitly: on Python 3.13 it crashed the interpreter at exit (exit code 139).
+
+Exit codes: 0 = snapshot downloaded, 1 = nothing downloaded or the directory is not writable, 2 = wrong command line options.
+
 After the download start the validator with `--no-snapshot-fetch`, otherwise it may decide that the local snapshot is too old (`--maximum-local-snapshot-age`, 2500 slots by default) and look for another one.
 
 Also check online public RPC finder - https://solana.rpc-finder.com/
@@ -28,7 +41,7 @@ Also check online public RPC finder - https://solana.rpc-finder.com/
 1. Finds all available RPCs  
 2. Get the number of the current slot  
 3. In multi-threaded mode, checks the slot numbers of all snapshots on all RPCs  
-*Starting from version 0.1.3, only the first 10 RPCs speed are tested in a loop. [See details here](https://github.com/c29r3/solana-snapshot-finder/releases/tag/0.1.3)
+*The download speed is measured on at most 15 RPCs per attempt.
 5. List of RPCs sorted by lowest latency
 `slots_diff = current_slot - snapshot_slot`
 5. Checks the download speed from RPC with the most recent snapshot. If `download_speed <min_download_speed`, then it checks the speed at the next node.  
