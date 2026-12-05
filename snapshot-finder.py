@@ -40,13 +40,15 @@ parser.add_argument('--snapshot_path', type=str, default=".", help='The location
                                                                      ' Example: /home/ubuntu/solana/validator-ledger')
 parser.add_argument('--num_of_retries', default=5, type=int, help='The number of retries if a suitable server for downloading the snapshot was not found')
 parser.add_argument('--sleep', default=7, type=int, help='Sleep before next retry (seconds)')
-parser.add_argument('--sort_order', default='latency', type=str, help='Priority way to sort the found servers. latency or slots_diff')
+parser.add_argument('--sort_order', default='latency', type=str, choices=['latency', 'slots_diff'], help='Priority way to sort the found servers. latency or slots_diff')
 parser.add_argument('-ipb', '--ip_blacklist', default='', type=str, help='Comma separated list of ip addresse (ip:port) that will be excluded from the scan. Example: -ipb 1.1.1.1:8899,8.8.8.8:8899')
 parser.add_argument('-b', '--blacklist', default='', type=str, help='If the same corrupted archive is constantly downloaded, you can exclude it.'
                     ' Specify either the number of the slot you want to exclude, or the hash of the archive name. '
                     'You can specify several, separated by commas. Example: -b 135501350,135501360 or --blacklist 135501350,some_hash')
 parser.add_argument("-v", "--verbose", help="increase output verbosity to DEBUG", action="store_true")
 args = parser.parse_args()
+if args.num_of_retries < 1:
+    parser.error('--num_of_retries must be 1 or more')
 
 DEFAULT_HEADERS = {"Content-Type": "application/json"}
 RPC = args.rpc_address
@@ -68,6 +70,9 @@ SORT_ORDER = args.sort_order
 BLACKLIST = str(args.blacklist).split(",")
 IP_BLACKLIST = str(args.ip_blacklist).split(",")
 FULL_LOCAL_SNAP_SLOT = 0
+# wget: give up on a stalled node after 60 s without data and 3 tries (defaults are 900 s and 20 tries;
+# Agave RPC nodes do not support HTTP Range, so every retry starts the file from the beginning)
+WGET_LIMITS = ['--tries=3', '--read-timeout=60']
 
 current_slot = 0
 DISCARDED_BY_ARCHIVE_TYPE = 0
@@ -80,28 +85,30 @@ DISCARDED_BY_PAIR = 0
 FULL_LOCAL_SNAPSHOTS = []
 # skip servers that do not fit the filters so as not to check them again
 unsuitable_servers = set()
+# The snapshot directory must exist and be writable before anything else (the log file lives there too)
+try:
+    Path(SNAPSHOT_PATH).mkdir(parents=True, exist_ok=True)
+    _perm_test = f'{SNAPSHOT_PATH}/write_perm_test-{os.getpid()}'
+    with open(_perm_test, 'w'):
+        pass
+    os.remove(_perm_test)
+except OSError as permErr:
+    print(f'ERROR: cannot write to {SNAPSHOT_PATH} as uid {os.getuid()}: {permErr}\n'
+          f'Run the script as the owner of this directory (in docker: --user 0:0 for a root-owned ledger).', file=sys.stderr)
+    sys.exit(1)
+
 # Configure Logging
 logging.getLogger('urllib3').setLevel(logging.WARNING)
-if args.verbose:
-    logging.basicConfig(
-        level=logging.DEBUG,
-        format="%(asctime)s [%(levelname)s] %(message)s",
-        handlers=[
-            logging.FileHandler(f'{SNAPSHOT_PATH}/snapshot-finder.log'),
-            logging.StreamHandler(sys.stdout),
-        ]
-    )
-
-else:
-    # logging.basicConfig(stream=sys.stdout, encoding='utf-8', level=logging.INFO, format='|%(asctime)s| %(message)s')
-        logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(message)s",
-        handlers=[
-            logging.FileHandler(f'{SNAPSHOT_PATH}/snapshot-finder.log'),
-            logging.StreamHandler(sys.stdout),
-        ]
-    )
+log_handlers = [logging.StreamHandler(sys.stdout)]
+try:
+    log_handlers.append(logging.FileHandler(f'{SNAPSHOT_PATH}/snapshot-finder.log'))
+except OSError as logErr:
+    print(f'WARNING: cannot open {SNAPSHOT_PATH}/snapshot-finder.log ({logErr}), logging to stdout only', file=sys.stderr)
+logging.basicConfig(
+    level=logging.DEBUG if args.verbose else logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=log_handlers,
+)
 logger = logging.getLogger(__name__)
 
 
@@ -151,7 +158,7 @@ def measure_speed(url: str, measure_time: int, request_path: str = '/snapshot.ta
             else:
                 # the loop was not interrupted by the time limit: the server sent the whole file
                 content_length = int(r.headers.get('content-length', 0) or 0)
-                finished = total_loaded > 0 and (content_length == 0 or total_loaded >= content_length)
+                finished = content_length > 0 and total_loaded >= content_length
 
     except Exception as speedErr:
         logger.info(f'Speed measurement failed for {url}: {speedErr}')
@@ -192,8 +199,7 @@ def do_request(url_: str, method_: str = 'GET', data_: str = '', timeout_: int =
 
     except Exception as unknwErr:
         DISCARDED_BY_UNKNW_ERR += 1
-        # logger.debug(f'error in do_request(): {unknwErr=}')
-        return f'error in do_request(): {reqErr}'
+        return f'error in do_request(): {unknwErr}'
 
 
 def get_current_slot():
@@ -247,8 +253,26 @@ def get_all_rpc_ips():
         return []
 
 
+def head_location(url: str):
+    # HEAD request without following the redirect --> (location, latency in ms) or None
+    r = do_request(url_=url, method_='head', timeout_=1)
+    if isinstance(r, str) or 'location' not in r.headers:
+        return None
+    return r.headers['location'], r.elapsed.total_seconds() * 1000
+
+
+def snapshot_slot_ok(slot: int, rpc_address: str) -> bool:
+    # with --slot the snapshot must be exactly at that slot, otherwise not older than --max_snapshot_age
+    if SPECIFIC_SLOT != 0:
+        return slot == SPECIFIC_SLOT
+    slots_diff = current_slot - slot
+    if slots_diff < -100:
+        logger.error(f'Something wrong with this snapshot\\rpc_node - {slots_diff=}. This node will be skipped {rpc_address=}')
+        return False
+    return slots_diff <= MAX_SNAPSHOT_AGE_IN_SLOTS
+
+
 def get_snapshot_slot(rpc_address: str):
-    global FULL_LOCAL_SNAP_SLOT
     global DISCARDED_BY_ARCHIVE_TYPE
     global DISCARDED_BY_LATENCY
     global DISCARDED_BY_SLOT
@@ -257,76 +281,76 @@ def get_snapshot_slot(rpc_address: str):
     pbar.update(1)
     url = f'http://{rpc_address}/snapshot.tar.bz2'
     inc_url = f'http://{rpc_address}/incremental-snapshot.tar.bz2'
-    # d = '{"jsonrpc":"2.0","id":1,"method":"getHighestSnapshotSlot"}'
+    reason = None
     try:
-        r = do_request(url_=inc_url, method_='head', timeout_=1)
-        if 'location' in str(r.headers) and 'error' not in str(r.text) and r.elapsed.total_seconds() * 1000 > MAX_LATENCY:
-            DISCARDED_BY_LATENCY += 1
-            return None
-
-        if 'location' in str(r.headers) and 'error' not in str(r.text):
-            snap_location_ = r.headers["location"]
-            if snap_location_.endswith('tar') is True:
-                DISCARDED_BY_ARCHIVE_TYPE += 1
+        # 1. incremental snapshot (on top of the local full snapshot or together with the node's full snapshot)
+        inc = head_location(inc_url)
+        if inc is not None:
+            inc_location, latency = inc
+            if latency > MAX_LATENCY:
+                DISCARDED_BY_LATENCY += 1
                 return None
-            incremental_snap_slot = int(snap_location_.split("-")[2])
-            snap_slot_ = int(snap_location_.split("-")[3])
-            slots_diff = current_slot - snap_slot_
-
-            if slots_diff < -100:
-                logger.error(f'Something wrong with this snapshot\\rpc_node - {slots_diff=}. This node will be skipped {rpc_address=}')
-                DISCARDED_BY_SLOT += 1
-                return
-
-            if slots_diff > MAX_SNAPSHOT_AGE_IN_SLOTS:
-                DISCARDED_BY_SLOT += 1
-                return
-
-            if FULL_LOCAL_SNAP_SLOT == incremental_snap_slot:
+            slots = parse_incremental_slots(inc_location)
+            if inc_location.endswith('tar') or slots is None:
+                reason = 'archive'
+            elif not snapshot_slot_ok(slots[1], rpc_address):
+                reason = 'slot'
+            elif FULL_LOCAL_SNAP_SLOT == slots[0]:
                 json_data["rpc_nodes"].append({
                     "snapshot_address": rpc_address,
-                    "slots_diff": slots_diff,
-                    "latency": r.elapsed.total_seconds() * 1000,
-                    "files_to_download": [snap_location_]
+                    "slots_diff": current_slot - slots[1],
+                    "latency": latency,
+                    "files_to_download": [inc_location]
                 })
                 return
+            else:
+                full = head_location(url)
+                if full is not None:
+                    full_location, _ = full
+                    # the incremental snapshot is usable only on top of the full snapshot it was built from
+                    if parse_full_slot(full_location) == slots[0] and not full_location.endswith('tar'):
+                        json_data["rpc_nodes"].append({
+                            "snapshot_address": rpc_address,
+                            "slots_diff": current_slot - slots[1],
+                            "latency": latency,
+                            "files_to_download": [inc_location, full_location],
+                        })
+                        return
+                    logger.debug(f'Incompatible pair on {rpc_address=}: {inc_location} is based on {slots[0]}, full is {full_location}')
+                    reason = 'pair'
+            # the incremental snapshot did not fit: the full snapshot alone may still fit (e.g. with --slot)
 
-            r2 = do_request(url_=url, method_='head', timeout_=1)
-            if 'location' in str(getattr(r2, 'headers', '')) and 'error' not in str(r2.text):
-                full_location_ = r2.headers['location']
-                # the incremental snapshot is usable only on top of the full snapshot it was built from
-                if parse_full_slot(full_location_) == incremental_snap_slot and not full_location_.endswith('tar'):
-                    json_data["rpc_nodes"].append({
-                        "snapshot_address": rpc_address,
-                        "slots_diff": slots_diff,
-                        "latency": r.elapsed.total_seconds() * 1000,
-                        "files_to_download": [snap_location_, full_location_],
-                    })
-                    return
-                logger.debug(f'Incompatible pair on {rpc_address=}: {snap_location_} is based on {incremental_snap_slot}, full is {full_location_}')
-                DISCARDED_BY_PAIR += 1
-
-        r = do_request(url_=url, method_='head', timeout_=1)
-        if 'location' in str(r.headers) and 'error' not in str(r.text):
-            snap_location_ = r.headers["location"]
-            # filtering uncompressed archives
-            if snap_location_.endswith('tar') is True:
-                DISCARDED_BY_ARCHIVE_TYPE += 1
+        # 2. full snapshot alone (also when the incremental request failed or timed out)
+        full = head_location(url)
+        if full is not None:
+            full_location, latency = full
+            full_slot = parse_full_slot(full_location)
+            if full_location.endswith('tar') or full_slot is None:
+                reason = reason or 'archive'
+            elif latency > MAX_LATENCY:
+                DISCARDED_BY_LATENCY += 1
                 return None
-            full_snap_slot_ = int(snap_location_.split("-")[1])
-            slots_diff_full = current_slot - full_snap_slot_
-            if slots_diff_full <= MAX_SNAPSHOT_AGE_IN_SLOTS and r.elapsed.total_seconds() * 1000 <= MAX_LATENCY:
-                # print(f'{rpc_address=} | {slots_diff=}')
+            elif snapshot_slot_ok(full_slot, rpc_address):
                 json_data["rpc_nodes"].append({
                     "snapshot_address": rpc_address,
-                    "slots_diff": slots_diff_full,
-                    "latency": r.elapsed.total_seconds() * 1000,
-                    "files_to_download": [snap_location_]
+                    "slots_diff": current_slot - full_slot,
+                    "latency": latency,
+                    "files_to_download": [full_location]
                 })
                 return
+            else:
+                reason = reason or 'slot'
+
+        if reason == 'pair':
+            DISCARDED_BY_PAIR += 1
+        elif reason == 'slot':
+            DISCARDED_BY_SLOT += 1
+        elif reason == 'archive':
+            DISCARDED_BY_ARCHIVE_TYPE += 1
         return None
 
     except Exception as getSnapErr_:
+        logger.debug(f'get_snapshot_slot({rpc_address}) failed: {getSnapErr_}')
         return None
 
 
@@ -350,7 +374,7 @@ def incremental_only(rpc_node: dict) -> bool:
 
 def download(url: str):
     fname = url[url.rfind('/'):].replace("/", "")
-    temp_fname = f'{SNAPSHOT_PATH}/tmp-{fname}'
+    temp_fname = f'{SNAPSHOT_PATH}/tmp-{os.getpid()}-{fname}'
     # try:
     #     resp = requests.get(url, stream=True)
     #     total = int(resp.headers.get('content-length', 0))
@@ -374,12 +398,12 @@ def download(url: str):
     try:
         # dirty trick with wget. Details here - https://github.com/c29r3/solana-snapshot-finder/issues/11
         if MAX_DOWNLOAD_SPEED_MB is not None:
-            process = subprocess.run([wget_path, '--progress=dot:giga', f'--limit-rate={MAX_DOWNLOAD_SPEED_MB}M',
+            process = subprocess.run([wget_path, '--progress=dot:giga', f'--limit-rate={MAX_DOWNLOAD_SPEED_MB}M', *WGET_LIMITS,
                                       '--trust-server-names', url, f'-O{temp_fname}'],
               stdout=subprocess.PIPE,
               universal_newlines=True)
         else:
-            process = subprocess.run([wget_path, '--progress=dot:giga', '--trust-server-names', url, f'-O{temp_fname}'],
+            process = subprocess.run([wget_path, '--progress=dot:giga', *WGET_LIMITS, '--trust-server-names', url, f'-O{temp_fname}'],
               stdout=subprocess.PIPE,
               universal_newlines=True)
 
@@ -408,6 +432,8 @@ def main_worker():
         global DISCARDED_BY_UNKNW_ERR, DISCARDED_BY_TIMEOUT, DISCARDED_BY_PAIR
         # every attempt builds its list from scratch against the fresh current slot
         json_data["rpc_nodes"] = []
+        # a node that failed in a previous attempt (slow, dropped connection) gets another chance
+        unsuitable_servers.clear()
         DISCARDED_BY_ARCHIVE_TYPE = DISCARDED_BY_LATENCY = DISCARDED_BY_SLOT = DISCARDED_BY_VERSION = 0
         DISCARDED_BY_UNKNW_ERR = DISCARDED_BY_TIMEOUT = DISCARDED_BY_PAIR = 0
         rpc_nodes = list(set(get_all_rpc_ips()))
@@ -421,10 +447,12 @@ def main_worker():
         # Search for full local snapshots.
         # If such a snapshot is found and it is not too old, then the script will try to find and download an incremental snapshot
         # The slot is kept as int: it is compared with the int slot taken from the node's incremental snapshot name.
+        FULL_LOCAL_SNAP_SLOT = 0
         FULL_LOCAL_SNAPSHOTS = []
         for local_path in glob.glob(f'{SNAPSHOT_PATH}/snapshot-*tar*'):
-            m = re.match(r'^snapshot-(\d+)-', os.path.basename(local_path))
-            if m:
+            m = re.match(r'^snapshot-(\d+)-\w+\.tar\.(zst|lz4|bz2|gz)$', os.path.basename(local_path))
+            # only real, non-empty archive files count
+            if m and os.path.isfile(local_path) and os.path.getsize(local_path) > 0:
                 FULL_LOCAL_SNAPSHOTS.append((int(m.group(1)), local_path))
         if len(FULL_LOCAL_SNAPSHOTS) > 0:
             FULL_LOCAL_SNAPSHOTS.sort(reverse=True)
@@ -439,6 +467,8 @@ def main_worker():
         pool.map(get_snapshot_slot, rpc_nodes)
         pool.close()
         pool.join()
+        # close the progress bar explicitly: on Python 3.13 its destructor crashed the interpreter at exit
+        pbar.close()
         logger.info(f'Found suitable RPCs: {len(json_data["rpc_nodes"])}')
         logger.info(f'The following information shows for what reason and how many RPCs were skipped.'
         f'Timeout most probably mean, that node RPC port does not respond (port is closed)\n'
@@ -513,16 +543,18 @@ def main_worker():
 
 
                     if 'incremental' in path:
-                        # the node may have a newer incremental snapshot by now; take it only if it has the same base
+                        # the node may have a newer incremental snapshot by now; take it only if it has the same base.
+                        # With --slot the checked snapshot is downloaded as is.
                         best_snapshot_node = f'http://{rpc_node["snapshot_address"]}{path}'
-                        checked_base = parse_incremental_slots(path)[0]
-                        r = do_request(f'http://{rpc_node["snapshot_address"]}/incremental-snapshot.tar.bz2', method_='head', timeout_=2)
-                        if 'location' in str(getattr(r, 'headers', '')) and 'error' not in str(r.text):
-                            fresh = parse_incremental_slots(r.headers["location"])
-                            if fresh is not None and fresh[0] == checked_base:
-                                best_snapshot_node = f'http://{rpc_node["snapshot_address"]}{r.headers["location"]}'
-                            else:
-                                logger.info(f'Newer incremental snapshot {r.headers["location"]} has another base, keeping {path}')
+                        checked_base, checked_slot = parse_incremental_slots(path)
+                        if SPECIFIC_SLOT == 0:
+                            r = do_request(f'http://{rpc_node["snapshot_address"]}/incremental-snapshot.tar.bz2', method_='head', timeout_=2)
+                            if not isinstance(r, str) and 'location' in r.headers:
+                                fresh = parse_incremental_slots(r.headers["location"])
+                                if fresh is not None and fresh[0] == checked_base and fresh[1] >= checked_slot:
+                                    best_snapshot_node = f'http://{rpc_node["snapshot_address"]}{r.headers["location"]}'
+                                else:
+                                    logger.info(f'Incremental snapshot {r.headers["location"]} has another base, keeping {path}')
 
                     else:
                         best_snapshot_node = f'http://{rpc_node["snapshot_address"]}{path}'
@@ -554,7 +586,7 @@ def main_worker():
         return 1
 
 
-logger.info("Version: 0.4.0")
+logger.info("Version: 0.4.1")
 logger.info("https://github.com/nodtechee/solana-snapshotfinder (based on https://github.com/c29r3/solana-snapshot-finder)\n\n")
 logger.info(f'{RPC=}\n'
       f'{MAX_SNAPSHOT_AGE_IN_SLOTS=}\n'
@@ -565,14 +597,6 @@ logger.info(f'{RPC=}\n'
       f'{NUM_OF_MAX_ATTEMPTS=}\n'
       f'{WITH_PRIVATE_RPC=}\n'
       f'{SORT_ORDER=}')
-
-try:
-    f_ = open(f'{SNAPSHOT_PATH}/write_perm_test', 'w')
-    f_.close()
-    os.remove(f'{SNAPSHOT_PATH}/write_perm_test')
-except IOError:
-    logger.error(f'\nCheck {SNAPSHOT_PATH=} and permissions')
-    Path(SNAPSHOT_PATH).mkdir(parents=True, exist_ok=True)
 
 wget_path = shutil.which("wget")
 
