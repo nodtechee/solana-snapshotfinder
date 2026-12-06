@@ -50,11 +50,11 @@ Use `--user 0:0` if the ledger folder belongs to root. Otherwise use the folder 
 | `--snapshot_path` | `.` | Where to save the snapshot |
 | `--min_download_speed` | 60 | Minimum speed, MB/s |
 | `--max_snapshot_age` | 1300 | Maximum snapshot age, slots |
-| `--max_latency` | 100 | Maximum node latency, ms |
+| `--max_latency` | 100 | Maximum node latency, ms (checked for every file that will be downloaded) |
 | `--slot` | – | Download only a snapshot at exactly this slot (cluster restarts) |
 | `--max_download_time` | 0 (off) | Give up on one file after this many minutes and try the next node |
 | `--num_of_retries` | 5 | Number of attempts |
-| `-ipb` / `-b` | – | Skip these nodes (ip:port) / these snapshots (slot or hash) |
+| `-ipb` / `-b` | – | Skip these nodes (ip:port) / these snapshots (exact slot or hash) |
 
 Full list: `./venv/bin/python snapshot-finder.py --help`
 
@@ -71,7 +71,9 @@ So it is safe to chain: `snapshot-finder.py ... && systemctl start your-validato
 Compared with the original 0.3.9:
 
 * Broken or cut-off downloads are deleted, never left as a snapshot.
-* One bad node no longer stops the search.
+* Only `.tar.zst` and `.tar.lz4` archives are taken, the formats the validator can load.
+* Empty or blacklisted archives in the folder are moved to `snapshot-finder-ignored/`, so the validator cannot load them by mistake.
+* One bad node, or one broken entry in the node list, no longer stops the search.
 * The full and incremental snapshots are checked to match each other.
 * `--slot` means exactly that slot.
 * If you have the full snapshot already, only the incremental one is downloaded.
