@@ -38,6 +38,7 @@ parser.add_argument('--with_private_rpc', action="store_true", help='Enable addi
 parser.add_argument('--measurement_time', default=7, type=int, help='Time in seconds during which the script will measure the download speed')
 parser.add_argument('--snapshot_path', type=str, default=".", help='The location where the snapshot will be downloaded (absolute path).'
                                                                      ' Example: /home/ubuntu/solana/validator-ledger')
+parser.add_argument('--max_download_time', default=0, type=int, help='Maximum time in minutes for downloading one file; the download is aborted and the next node is tried (0 = no limit)')
 parser.add_argument('--num_of_retries', default=5, type=int, help='The number of retries if a suitable server for downloading the snapshot was not found')
 parser.add_argument('--sleep', default=7, type=int, help='Sleep before next retry (seconds)')
 parser.add_argument('--sort_order', default='latency', type=str, choices=['latency', 'slots_diff'], help='Priority way to sort the found servers. latency or slots_diff')
@@ -49,6 +50,8 @@ parser.add_argument("-v", "--verbose", help="increase output verbosity to DEBUG"
 args = parser.parse_args()
 if args.num_of_retries < 1:
     parser.error('--num_of_retries must be 1 or more')
+if args.max_download_time < 0:
+    parser.error('--max_download_time must be 0 (no limit) or more')
 
 DEFAULT_HEADERS = {"Content-Type": "application/json"}
 RPC = args.rpc_address
@@ -62,6 +65,7 @@ MIN_DOWNLOAD_SPEED_MB = args.min_download_speed
 MAX_DOWNLOAD_SPEED_MB = args.max_download_speed
 SPEED_MEASURE_TIME_SEC = args.measurement_time
 MAX_LATENCY = args.max_latency
+MAX_DOWNLOAD_TIME_SEC = args.max_download_time * 60
 SNAPSHOT_PATH = args.snapshot_path if args.snapshot_path[-1] != '/' else args.snapshot_path[:-1]
 NUM_OF_MAX_ATTEMPTS = args.num_of_retries
 SLEEP_BEFORE_RETRY = args.sleep
@@ -287,11 +291,11 @@ def get_snapshot_slot(rpc_address: str):
         inc = head_location(inc_url)
         if inc is not None:
             inc_location, latency = inc
-            if latency > MAX_LATENCY:
-                DISCARDED_BY_LATENCY += 1
-                return None
             slots = parse_incremental_slots(inc_location)
-            if inc_location.endswith('tar') or slots is None:
+            if latency > MAX_LATENCY:
+                # only this answer was slow: the full snapshot of the same node is still checked below
+                reason = 'latency'
+            elif inc_location.endswith('tar') or slots is None:
                 reason = 'archive'
             elif not snapshot_slot_ok(slots[1], rpc_address):
                 reason = 'slot'
@@ -335,13 +339,17 @@ def get_snapshot_slot(rpc_address: str):
                     "snapshot_address": rpc_address,
                     "slots_diff": current_slot - full_slot,
                     "latency": latency,
-                    "files_to_download": [full_location]
+                    "files_to_download": [full_location],
+                    # the same full snapshot is already on disk: this node gives nothing new
+                    "nothing_new": full_slot == FULL_LOCAL_SNAP_SLOT,
                 })
                 return
             else:
                 reason = reason or 'slot'
 
-        if reason == 'pair':
+        if reason == 'latency':
+            DISCARDED_BY_LATENCY += 1
+        elif reason == 'pair':
             DISCARDED_BY_PAIR += 1
         elif reason == 'slot':
             DISCARDED_BY_SLOT += 1
@@ -364,6 +372,25 @@ def parse_incremental_slots(location: str):
     # '/incremental-snapshot-<base slot>-<slot>-<hash>.tar.zst' --> (base slot, slot) or None
     m = re.match(r'^/?incremental-snapshot-(\d+)-(\d+)-', str(location))
     return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def is_blacklisted(text: str) -> bool:
+    # --blacklist: slot numbers or archive hashes, matched against the archive names
+    return BLACKLIST != [''] and any(b and b in str(text) for b in BLACKLIST)
+
+
+def refreshed_incremental_ok(location: str, checked_base: int, checked_slot: int) -> bool:
+    # A newer incremental snapshot offered right before the download must pass the same checks as the checked one:
+    # same base, not older, compressed archive, not blacklisted, not ahead of the cluster.
+    slots = parse_incremental_slots(location)
+    if slots is None or slots[0] != checked_base or slots[1] < checked_slot:
+        return False
+    if location.endswith('tar') or is_blacklisted(location):
+        return False
+    cluster_slot = get_current_slot()
+    if cluster_slot is not None and slots[1] - cluster_slot > 100:
+        return False
+    return True
 
 
 def incremental_only(rpc_node: dict) -> bool:
@@ -395,17 +422,18 @@ def download(url: str):
     # except (ReadTimeout, ConnectTimeout, HTTPError, Timeout, ConnectionError) as downlErr:
     #     logger.error(f'Exception in download() func\n {downlErr}')
 
+    run_timeout = MAX_DOWNLOAD_TIME_SEC if MAX_DOWNLOAD_TIME_SEC > 0 else None
     try:
         # dirty trick with wget. Details here - https://github.com/c29r3/solana-snapshot-finder/issues/11
         if MAX_DOWNLOAD_SPEED_MB is not None:
             process = subprocess.run([wget_path, '--progress=dot:giga', f'--limit-rate={MAX_DOWNLOAD_SPEED_MB}M', *WGET_LIMITS,
                                       '--trust-server-names', url, f'-O{temp_fname}'],
               stdout=subprocess.PIPE,
-              universal_newlines=True)
+              universal_newlines=True, timeout=run_timeout)
         else:
             process = subprocess.run([wget_path, '--progress=dot:giga', *WGET_LIMITS, '--trust-server-names', url, f'-O{temp_fname}'],
               stdout=subprocess.PIPE,
-              universal_newlines=True)
+              universal_newlines=True, timeout=run_timeout)
 
         if process.returncode != 0:
             # wget failed (connection dropped, server error, ...): never keep a partial archive
@@ -417,6 +445,12 @@ def download(url: str):
         logger.info(f'Rename the downloaded file {temp_fname} --> {fname}')
         os.rename(temp_fname, f'{SNAPSHOT_PATH}/{fname}')
         return True
+
+    except subprocess.TimeoutExpired:
+        logger.error(f'Download of {url} took longer than --max_download_time {args.max_download_time} min --> aborted, removing {temp_fname}')
+        if os.path.exists(temp_fname):
+            os.remove(temp_fname)
+        return False
 
     except Exception as unknwErr:
         logger.error(f'Exception in download() func. Make sure wget is installed\n{unknwErr}')
@@ -481,7 +515,8 @@ def main_worker():
 
         # sort list of rpc node by SORT_ORDER (latency)
         # nodes whose incremental snapshot fits the local full snapshot come first: only the incremental file is downloaded
-        rpc_nodes_sorted = sorted(json_data["rpc_nodes"], key=lambda k: (not incremental_only(k), k[SORT_ORDER]))
+        # nodes that offer only the full snapshot already on disk come last
+        rpc_nodes_sorted = sorted(json_data["rpc_nodes"], key=lambda k: (k.get("nothing_new", False), not incremental_only(k), k[SORT_ORDER]))
 
         json_data.update({
             "last_update_at": time.time(),
@@ -509,10 +544,15 @@ def main_worker():
                 break
 
             # filter blacklisted snapshots
-            if BLACKLIST != ['']:
-                if any(i in str(rpc_node["files_to_download"]) for i in BLACKLIST):
-                    logger.info(f'{i}\\{len(json_data["rpc_nodes"])} BLACKLISTED --> {rpc_node}')
-                    continue
+            if is_blacklisted(rpc_node["files_to_download"]):
+                logger.info(f'{i}\\{len(json_data["rpc_nodes"])} BLACKLISTED --> {rpc_node}')
+                continue
+
+            if rpc_node.get("nothing_new"):
+                # every node with a newer snapshot has been tried: the local full snapshot is the newest that fits
+                logger.info(f'No newer snapshot found. The local full snapshot at slot {FULL_LOCAL_SNAP_SLOT} fits the parameters'
+                            f' (offered by {rpc_node["snapshot_address"]}) --> nothing to download')
+                return 0
 
             logger.info(f'{i}\\{len(json_data["rpc_nodes"])} checking the speed {rpc_node}')
             if rpc_node["snapshot_address"] in unsuitable_servers:
@@ -549,12 +589,11 @@ def main_worker():
                         checked_base, checked_slot = parse_incremental_slots(path)
                         if SPECIFIC_SLOT == 0:
                             r = do_request(f'http://{rpc_node["snapshot_address"]}/incremental-snapshot.tar.bz2', method_='head', timeout_=2)
-                            if not isinstance(r, str) and 'location' in r.headers:
-                                fresh = parse_incremental_slots(r.headers["location"])
-                                if fresh is not None and fresh[0] == checked_base and fresh[1] >= checked_slot:
+                            if not isinstance(r, str) and 'location' in r.headers and r.headers["location"] != path:
+                                if refreshed_incremental_ok(r.headers["location"], checked_base, checked_slot):
                                     best_snapshot_node = f'http://{rpc_node["snapshot_address"]}{r.headers["location"]}'
                                 else:
-                                    logger.info(f'Incremental snapshot {r.headers["location"]} has another base, keeping {path}')
+                                    logger.info(f'Incremental snapshot {r.headers["location"]} did not pass the checks, keeping {path}')
 
                     else:
                         best_snapshot_node = f'http://{rpc_node["snapshot_address"]}{path}'
@@ -572,6 +611,11 @@ def main_worker():
                 logger.error(f'Download from {rpc_node["snapshot_address"]} failed --> trying the next node')
                 unsuitable_servers.add(rpc_node["snapshot_address"])
 
+        if any(n.get("nothing_new") for n in json_data["rpc_nodes"]):
+            logger.info(f'No newer snapshot could be downloaded. The local full snapshot at slot {FULL_LOCAL_SNAP_SLOT}'
+                        f' fits the parameters --> nothing to download')
+            return 0
+
         logger.error(f'No snapshot was downloaded with the given parameters: {args.min_download_speed=}'
               f'\nTry restarting the script with --with_private_rpc'
               f' RETRY #{NUM_OF_ATTEMPTS}\\{NUM_OF_MAX_ATTEMPTS}')
@@ -586,7 +630,7 @@ def main_worker():
         return 1
 
 
-logger.info("Version: 0.4.1")
+logger.info("Version: 0.4.2")
 logger.info("https://github.com/nodtechee/solana-snapshotfinder (based on https://github.com/c29r3/solana-snapshot-finder)\n\n")
 logger.info(f'{RPC=}\n'
       f'{MAX_SNAPSHOT_AGE_IN_SLOTS=}\n'
@@ -596,7 +640,8 @@ logger.info(f'{RPC=}\n'
       f'{THREADS_COUNT=}\n'
       f'{NUM_OF_MAX_ATTEMPTS=}\n'
       f'{WITH_PRIVATE_RPC=}\n'
-      f'{SORT_ORDER=}')
+      f'{SORT_ORDER=}\n'
+      f'{MAX_DOWNLOAD_TIME_SEC=}')
 
 wget_path = shutil.which("wget")
 
