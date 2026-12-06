@@ -295,7 +295,7 @@ def get_snapshot_slot(rpc_address: str):
             if latency > MAX_LATENCY:
                 # only this answer was slow: the full snapshot of the same node is still checked below
                 reason = 'latency'
-            elif inc_location.endswith('tar') or slots is None:
+            elif slots is None:
                 reason = 'archive'
             elif not snapshot_slot_ok(slots[1], rpc_address):
                 reason = 'slot'
@@ -312,7 +312,7 @@ def get_snapshot_slot(rpc_address: str):
                 if full is not None:
                     full_location, _ = full
                     # the incremental snapshot is usable only on top of the full snapshot it was built from
-                    if parse_full_slot(full_location) == slots[0] and not full_location.endswith('tar'):
+                    if parse_full_slot(full_location) == slots[0]:
                         json_data["rpc_nodes"].append({
                             "snapshot_address": rpc_address,
                             "slots_diff": current_slot - slots[1],
@@ -329,7 +329,7 @@ def get_snapshot_slot(rpc_address: str):
         if full is not None:
             full_location, latency = full
             full_slot = parse_full_slot(full_location)
-            if full_location.endswith('tar') or full_slot is None:
+            if full_slot is None:
                 reason = reason or 'archive'
             elif latency > MAX_LATENCY:
                 DISCARDED_BY_LATENCY += 1
@@ -362,15 +362,21 @@ def get_snapshot_slot(rpc_address: str):
         return None
 
 
+# Snapshot archive names: the whole name must match, with a compressed archive extension
+ARCHIVE_EXT = r'\.tar\.(?:zst|lz4|bz2|gz)'
+FULL_NAME_RE = re.compile(r'^/?snapshot-(\d+)-([A-Za-z0-9]+)' + ARCHIVE_EXT + r'$')
+INCREMENTAL_NAME_RE = re.compile(r'^/?incremental-snapshot-(\d+)-(\d+)-([A-Za-z0-9]+)' + ARCHIVE_EXT + r'$')
+
+
 def parse_full_slot(location: str):
-    # '/snapshot-<slot>-<hash>.tar.zst' --> slot (int) or None
-    m = re.match(r'^/?snapshot-(\d+)-', str(location))
+    # '/snapshot-<slot>-<hash>.tar.zst' --> slot (int), None for any other name
+    m = FULL_NAME_RE.match(str(location))
     return int(m.group(1)) if m else None
 
 
 def parse_incremental_slots(location: str):
-    # '/incremental-snapshot-<base slot>-<slot>-<hash>.tar.zst' --> (base slot, slot) or None
-    m = re.match(r'^/?incremental-snapshot-(\d+)-(\d+)-', str(location))
+    # '/incremental-snapshot-<base slot>-<slot>-<hash>.tar.zst' --> (base slot, slot), None for any other name
+    m = INCREMENTAL_NAME_RE.match(str(location))
     return (int(m.group(1)), int(m.group(2))) if m else None
 
 
@@ -385,7 +391,7 @@ def refreshed_incremental_ok(location: str, checked_base: int, checked_slot: int
     slots = parse_incremental_slots(location)
     if slots is None or slots[0] != checked_base or slots[1] < checked_slot:
         return False
-    if location.endswith('tar') or is_blacklisted(location):
+    if is_blacklisted(location):
         return False
     cluster_slot = get_current_slot()
     if cluster_slot is not None and slots[1] - cluster_slot > 100:
@@ -484,10 +490,15 @@ def main_worker():
         FULL_LOCAL_SNAP_SLOT = 0
         FULL_LOCAL_SNAPSHOTS = []
         for local_path in glob.glob(f'{SNAPSHOT_PATH}/snapshot-*tar*'):
-            m = re.match(r'^snapshot-(\d+)-\w+\.tar\.(zst|lz4|bz2|gz)$', os.path.basename(local_path))
-            # only real, non-empty archive files count
-            if m and os.path.isfile(local_path) and os.path.getsize(local_path) > 0:
-                FULL_LOCAL_SNAPSHOTS.append((int(m.group(1)), local_path))
+            local_name = os.path.basename(local_path)
+            local_slot = parse_full_slot(local_name)
+            # only real, non-empty archive files count; a blacklisted local archive is ignored like any other blacklisted one
+            if local_slot is None or not os.path.isfile(local_path) or os.path.getsize(local_path) == 0:
+                continue
+            if is_blacklisted(local_name):
+                logger.info(f'Local full snapshot {local_path} is blacklisted --> ignored')
+                continue
+            FULL_LOCAL_SNAPSHOTS.append((local_slot, local_path))
         if len(FULL_LOCAL_SNAPSHOTS) > 0:
             FULL_LOCAL_SNAPSHOTS.sort(reverse=True)
             FULL_LOCAL_SNAP_SLOT, full_local_path = FULL_LOCAL_SNAPSHOTS[0]
@@ -611,7 +622,7 @@ def main_worker():
                 logger.error(f'Download from {rpc_node["snapshot_address"]} failed --> trying the next node')
                 unsuitable_servers.add(rpc_node["snapshot_address"])
 
-        if any(n.get("nothing_new") for n in json_data["rpc_nodes"]):
+        if FULL_LOCAL_SNAP_SLOT and any(n.get("nothing_new") and not is_blacklisted(n["files_to_download"]) for n in json_data["rpc_nodes"]):
             logger.info(f'No newer snapshot could be downloaded. The local full snapshot at slot {FULL_LOCAL_SNAP_SLOT}'
                         f' fits the parameters --> nothing to download')
             return 0
@@ -630,7 +641,7 @@ def main_worker():
         return 1
 
 
-logger.info("Version: 0.4.2")
+logger.info("Version: 0.4.3")
 logger.info("https://github.com/nodtechee/solana-snapshotfinder (based on https://github.com/c29r3/solana-snapshot-finder)\n\n")
 logger.info(f'{RPC=}\n'
       f'{MAX_SNAPSHOT_AGE_IN_SLOTS=}\n'
