@@ -23,7 +23,14 @@ Version 0.4.1:
 * `--num_of_retries` must be 1 or more, `--sort_order` accepts only `latency` or `slots_diff`.
 * The progress bar is closed explicitly: on Python 3.13 it crashed the interpreter at exit (exit code 139).
 
-Exit codes: 0 = snapshot downloaded, 1 = nothing downloaded or the directory is not writable, 2 = wrong command line options.
+Version 0.4.2:
+
+* A slow answer for the incremental snapshot (over `--max_latency`) no longer excludes the node: its full snapshot is still checked.
+* If the newest snapshot that fits is the full snapshot already on disk, the script says so («nothing to download») and exits with 0. Nodes that offer only this snapshot are tried last, after all nodes with something newer.
+* A newer incremental snapshot offered by the node right before the download is taken only if it passes the same checks: same base, not older, compressed, not in `--blacklist`, not ahead of the cluster. Otherwise the checked one is downloaded.
+* New option `--max_download_time` (minutes, default 0 = no limit): a download of one file that takes longer is aborted, the temporary file is removed and the next node is tried.
+
+Exit codes: 0 = a fitting snapshot is in `--snapshot_path` (downloaded now, or the local full snapshot is already the newest that fits), 1 = nothing fitting or the directory is not writable, 2 = wrong command line options.
 
 After the download start the validator with `--no-snapshot-fetch`, otherwise it may decide that the local snapshot is too old (`--maximum-local-snapshot-age`, 2500 slots by default) and look for another one.
 
@@ -72,6 +79,9 @@ options:
                         snapshots can be downloaded.
   --measurement_time MEASUREMENT_TIME
                         Time in seconds during which the script will measure the download speed
+  --max_download_time MAX_DOWNLOAD_TIME
+                        Maximum time in minutes for downloading one file; the download is aborted and the
+                        next node is tried (0 = no limit)
   --snapshot_path SNAPSHOT_PATH
                         The location where the snapshot will be downloaded (absolute path). Example:
                         /home/ubuntu/solana/validator-ledger
