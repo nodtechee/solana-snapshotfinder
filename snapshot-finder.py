@@ -1,6 +1,5 @@
 import os
 import re
-import glob
 import requests
 import time
 import shutil
@@ -86,6 +85,7 @@ DISCARDED_BY_VERSION = 0
 DISCARDED_BY_UNKNW_ERR = 0
 DISCARDED_BY_TIMEOUT = 0
 DISCARDED_BY_PAIR = 0
+DISCARDED_BY_BLACKLIST = 0
 FULL_LOCAL_SNAPSHOTS = []
 # skip servers that do not fit the filters so as not to check them again
 unsuitable_servers = set()
@@ -211,6 +211,10 @@ def get_current_slot():
     d = '{"jsonrpc":"2.0","id":1, "method":"getSlot"}'
     try:
         r = do_request(url_=RPC, method_='post', data_=d, timeout_=25)
+        if isinstance(r, str):
+            # timeout or connection error: do_request returned the error text
+            logger.error(f'Can\'t get current slot: {r}')
+            return None
         if 'result' in str(r.text):
             return r.json()["result"]
         else:
@@ -231,17 +235,30 @@ def get_all_rpc_ips():
     logger.debug("get_all_rpc_ips()")
     d = '{"jsonrpc":"2.0", "id":1, "method":"getClusterNodes"}'
     r = do_request(url_=RPC, method_='post', data_=d, timeout_=25)
-    if 'result' in str(r.text):
+    if isinstance(r, str):
+        # timeout or connection error: do_request returned the error text
+        logger.error(f'Can\'t get RPC ip addresses: {r}')
+        return []
+    try:
+        answer = r.json()
+    except ValueError:
+        answer = None
+    cluster_nodes = answer.get("result") if isinstance(answer, dict) else None
+    if isinstance(cluster_nodes, list):
         rpc_ips = []
-        for node in r.json()["result"]:
-            if (WILDCARD_VERSION is not None and node["version"] and WILDCARD_VERSION not in node["version"]) or \
-               (SPECIFIC_VERSION is not None and node["version"] and node["version"] != SPECIFIC_VERSION):
+        for node in cluster_nodes:
+            # one bad entry (no address, unexpected format) must not stop the search over the whole list
+            if not isinstance(node, dict):
+                continue
+            version = node.get("version")
+            if (WILDCARD_VERSION is not None and version and WILDCARD_VERSION not in version) or \
+               (SPECIFIC_VERSION is not None and version and version != SPECIFIC_VERSION):
                 DISCARDED_BY_VERSION += 1
                 continue
-            if node["rpc"] is not None:
+            if node.get("rpc"):
                 rpc_ips.append(node["rpc"])
-            elif WITH_PRIVATE_RPC is True:
-                gossip_ip = node["gossip"].split(":")[0]
+            elif WITH_PRIVATE_RPC is True and node.get("gossip"):
+                gossip_ip = str(node["gossip"]).rsplit(":", 1)[0]
                 rpc_ips.append(f'{gossip_ip}:8899')
 
         rpc_ips = list(set(rpc_ips))
@@ -281,6 +298,7 @@ def get_snapshot_slot(rpc_address: str):
     global DISCARDED_BY_LATENCY
     global DISCARDED_BY_SLOT
     global DISCARDED_BY_PAIR
+    global DISCARDED_BY_BLACKLIST
 
     pbar.update(1)
     url = f'http://{rpc_address}/snapshot.tar.bz2'
@@ -297,6 +315,8 @@ def get_snapshot_slot(rpc_address: str):
                 reason = 'latency'
             elif slots is None:
                 reason = 'archive'
+            elif is_blacklisted(inc_location):
+                reason = 'blacklist'
             elif not snapshot_slot_ok(slots[1], rpc_address):
                 reason = 'slot'
             elif FULL_LOCAL_SNAP_SLOT == slots[0]:
@@ -310,9 +330,17 @@ def get_snapshot_slot(rpc_address: str):
             else:
                 full = head_location(url)
                 if full is not None:
-                    full_location, _ = full
+                    full_location, full_latency = full
                     # the incremental snapshot is usable only on top of the full snapshot it was built from
-                    if parse_full_slot(full_location) == slots[0]:
+                    if full_latency > MAX_LATENCY:
+                        # both files are downloaded from this node: the full answer must be fast enough too
+                        reason = 'latency'
+                    elif parse_full_slot(full_location) != slots[0]:
+                        logger.debug(f'Incompatible pair on {rpc_address=}: {inc_location} is based on {slots[0]}, full is {full_location}')
+                        reason = 'pair'
+                    elif is_blacklisted(full_location):
+                        reason = 'blacklist'
+                    else:
                         json_data["rpc_nodes"].append({
                             "snapshot_address": rpc_address,
                             "slots_diff": current_slot - slots[1],
@@ -320,8 +348,6 @@ def get_snapshot_slot(rpc_address: str):
                             "files_to_download": [inc_location, full_location],
                         })
                         return
-                    logger.debug(f'Incompatible pair on {rpc_address=}: {inc_location} is based on {slots[0]}, full is {full_location}')
-                    reason = 'pair'
             # the incremental snapshot did not fit: the full snapshot alone may still fit (e.g. with --slot)
 
         # 2. full snapshot alone (also when the incremental request failed or timed out)
@@ -331,6 +357,8 @@ def get_snapshot_slot(rpc_address: str):
             full_slot = parse_full_slot(full_location)
             if full_slot is None:
                 reason = reason or 'archive'
+            elif is_blacklisted(full_location):
+                reason = 'blacklist'
             elif latency > MAX_LATENCY:
                 DISCARDED_BY_LATENCY += 1
                 return None
@@ -355,6 +383,8 @@ def get_snapshot_slot(rpc_address: str):
             DISCARDED_BY_SLOT += 1
         elif reason == 'archive':
             DISCARDED_BY_ARCHIVE_TYPE += 1
+        elif reason == 'blacklist':
+            DISCARDED_BY_BLACKLIST += 1
         return None
 
     except Exception as getSnapErr_:
@@ -362,27 +392,37 @@ def get_snapshot_slot(rpc_address: str):
         return None
 
 
-# Snapshot archive names: the whole name must match, with a compressed archive extension
-ARCHIVE_EXT = r'\.tar\.(?:zst|lz4|bz2|gz)'
-FULL_NAME_RE = re.compile(r'^/?snapshot-(\d+)-([A-Za-z0-9]+)' + ARCHIVE_EXT + r'$')
-INCREMENTAL_NAME_RE = re.compile(r'^/?incremental-snapshot-(\d+)-(\d+)-([A-Za-z0-9]+)' + ARCHIVE_EXT + r'$')
+# Snapshot archive names exactly as Agave writes, serves and loads them (agave snapshots/src/paths.rs):
+# only .tar.zst and .tar.lz4. A node answers with '/<name>'; local file names are checked as '/' + name.
+ARCHIVE_EXT = r'\.tar\.(?:zst|lz4)'
+FULL_NAME_RE = re.compile(r'^/snapshot-(\d+)-([A-Za-z0-9]+)' + ARCHIVE_EXT + r'$')
+INCREMENTAL_NAME_RE = re.compile(r'^/incremental-snapshot-(\d+)-(\d+)-([A-Za-z0-9]+)' + ARCHIVE_EXT + r'$')
+# The validator looks for archives in the snapshot folder and in its 'remote' subfolder.
+# Empty or blacklisted archives are moved here, so that the validator cannot pick them instead of the downloaded ones.
+IGNORED_DIR_NAME = 'snapshot-finder-ignored'
 
 
 def parse_full_slot(location: str):
-    # '/snapshot-<slot>-<hash>.tar.zst' --> slot (int), None for any other name
+    # '/snapshot-<slot>-<hash>.tar.zst' --> slot (int), None for any other name (also without the leading '/')
     m = FULL_NAME_RE.match(str(location))
     return int(m.group(1)) if m else None
 
 
 def parse_incremental_slots(location: str):
-    # '/incremental-snapshot-<base slot>-<slot>-<hash>.tar.zst' --> (base slot, slot), None for any other name
+    # '/incremental-snapshot-<base slot>-<slot>-<hash>.tar.zst' --> (base slot, slot), None for any other name (also without the leading '/')
     m = INCREMENTAL_NAME_RE.match(str(location))
     return (int(m.group(1)), int(m.group(2))) if m else None
 
 
-def is_blacklisted(text: str) -> bool:
-    # --blacklist: slot numbers or archive hashes, matched against the archive names
-    return BLACKLIST != [''] and any(b and b in str(text) for b in BLACKLIST)
+def is_blacklisted(text) -> bool:
+    # --blacklist: slot numbers or archive hashes. An entry must equal a whole slot or hash in an archive name
+    # (-b 9990 must not hit snapshot-999000-...). text is one name or a list of names.
+    if BLACKLIST == ['']:
+        return False
+    fields = set()
+    for name in re.findall(r'(?:incremental-)?snapshot-[0-9A-Za-z.-]+', str(text)):
+        fields.update(re.split(r'[-.]', name))
+    return any(b and b in fields for b in BLACKLIST)
 
 
 def refreshed_incremental_ok(location: str, checked_base: int, checked_slot: int) -> bool:
@@ -397,6 +437,37 @@ def refreshed_incremental_ok(location: str, checked_base: int, checked_slot: int
     if cluster_slot is not None and slots[1] - cluster_slot > 100:
         return False
     return True
+
+
+def scan_local_archives():
+    # Full snapshots the validator would see --> [(slot, path)], highest first.
+    # Agave loads the highest full archive in the folder (or in 'remote') whatever is inside it, so an empty or
+    # blacklisted archive with the same or a higher slot would be loaded instead of the one downloaded now:
+    # such files are moved to IGNORED_DIR_NAME. Returns None if a file could not be moved.
+    full_snapshots = []
+    for folder in (SNAPSHOT_PATH, f'{SNAPSHOT_PATH}/remote'):
+        if not os.path.isdir(folder):
+            continue
+        for name in sorted(os.listdir(folder)):
+            local_path = f'{folder}/{name}'
+            full_slot = parse_full_slot('/' + name)
+            if (full_slot is None and parse_incremental_slots('/' + name) is None) or not os.path.isfile(local_path):
+                continue
+            problem = 'empty' if os.path.getsize(local_path) == 0 else 'blacklisted' if is_blacklisted(name) else None
+            if problem:
+                ignored_dir = f'{SNAPSHOT_PATH}/{IGNORED_DIR_NAME}'
+                try:
+                    os.makedirs(ignored_dir, exist_ok=True)
+                    os.replace(local_path, f'{ignored_dir}/{name}')
+                except OSError as moveErr:
+                    logger.error(f'Local archive {local_path} is {problem} and the validator could load it, but it cannot be moved'
+                                 f' to {ignored_dir}: {moveErr}. Move or delete it and start again')
+                    return None
+                logger.warning(f'Local archive {local_path} is {problem} --> moved to {ignored_dir}/ so that the validator does not load it')
+                continue
+            if full_slot is not None:
+                full_snapshots.append((full_slot, local_path))
+    return sorted(full_snapshots, reverse=True)
 
 
 def incremental_only(rpc_node: dict) -> bool:
@@ -469,13 +540,13 @@ def main_worker():
     try:
         global FULL_LOCAL_SNAP_SLOT
         global DISCARDED_BY_ARCHIVE_TYPE, DISCARDED_BY_LATENCY, DISCARDED_BY_SLOT, DISCARDED_BY_VERSION
-        global DISCARDED_BY_UNKNW_ERR, DISCARDED_BY_TIMEOUT, DISCARDED_BY_PAIR
+        global DISCARDED_BY_UNKNW_ERR, DISCARDED_BY_TIMEOUT, DISCARDED_BY_PAIR, DISCARDED_BY_BLACKLIST
         # every attempt builds its list from scratch against the fresh current slot
         json_data["rpc_nodes"] = []
         # a node that failed in a previous attempt (slow, dropped connection) gets another chance
         unsuitable_servers.clear()
         DISCARDED_BY_ARCHIVE_TYPE = DISCARDED_BY_LATENCY = DISCARDED_BY_SLOT = DISCARDED_BY_VERSION = 0
-        DISCARDED_BY_UNKNW_ERR = DISCARDED_BY_TIMEOUT = DISCARDED_BY_PAIR = 0
+        DISCARDED_BY_UNKNW_ERR = DISCARDED_BY_TIMEOUT = DISCARDED_BY_PAIR = DISCARDED_BY_BLACKLIST = 0
         rpc_nodes = list(set(get_all_rpc_ips()))
         if len(rpc_nodes) == 0:
             logger.error('The list of RPC nodes is empty')
@@ -488,19 +559,10 @@ def main_worker():
         # If such a snapshot is found and it is not too old, then the script will try to find and download an incremental snapshot
         # The slot is kept as int: it is compared with the int slot taken from the node's incremental snapshot name.
         FULL_LOCAL_SNAP_SLOT = 0
-        FULL_LOCAL_SNAPSHOTS = []
-        for local_path in glob.glob(f'{SNAPSHOT_PATH}/snapshot-*tar*'):
-            local_name = os.path.basename(local_path)
-            local_slot = parse_full_slot(local_name)
-            # only real, non-empty archive files count; a blacklisted local archive is ignored like any other blacklisted one
-            if local_slot is None or not os.path.isfile(local_path) or os.path.getsize(local_path) == 0:
-                continue
-            if is_blacklisted(local_name):
-                logger.info(f'Local full snapshot {local_path} is blacklisted --> ignored')
-                continue
-            FULL_LOCAL_SNAPSHOTS.append((local_slot, local_path))
+        FULL_LOCAL_SNAPSHOTS = scan_local_archives()
+        if FULL_LOCAL_SNAPSHOTS is None:
+            return 1
         if len(FULL_LOCAL_SNAPSHOTS) > 0:
-            FULL_LOCAL_SNAPSHOTS.sort(reverse=True)
             FULL_LOCAL_SNAP_SLOT, full_local_path = FULL_LOCAL_SNAPSHOTS[0]
             logger.info(f'Found full local snapshot {full_local_path} | {FULL_LOCAL_SNAP_SLOT=}')
 
@@ -518,7 +580,7 @@ def main_worker():
         logger.info(f'The following information shows for what reason and how many RPCs were skipped.'
         f'Timeout most probably mean, that node RPC port does not respond (port is closed)\n'
         f'{DISCARDED_BY_ARCHIVE_TYPE=} | {DISCARDED_BY_LATENCY=} |'
-        f' {DISCARDED_BY_SLOT=} | {DISCARDED_BY_PAIR=} | {DISCARDED_BY_VERSION=} | {DISCARDED_BY_TIMEOUT=} | {DISCARDED_BY_UNKNW_ERR=}')
+        f' {DISCARDED_BY_SLOT=} | {DISCARDED_BY_PAIR=} | {DISCARDED_BY_BLACKLIST=} | {DISCARDED_BY_VERSION=} | {DISCARDED_BY_TIMEOUT=} | {DISCARDED_BY_UNKNW_ERR=}')
 
         if len(json_data["rpc_nodes"]) == 0:
             logger.info(f'No snapshot nodes were found matching the given parameters: {args.max_snapshot_age=}')
@@ -641,7 +703,7 @@ def main_worker():
         return 1
 
 
-logger.info("Version: 0.4.3")
+logger.info("Version: 0.4.4")
 logger.info("https://github.com/nodtechee/solana-snapshotfinder (based on https://github.com/c29r3/solana-snapshot-finder)\n\n")
 logger.info(f'{RPC=}\n'
       f'{MAX_SNAPSHOT_AGE_IN_SLOTS=}\n'
