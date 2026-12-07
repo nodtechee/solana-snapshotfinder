@@ -466,24 +466,34 @@ def move_aside(local_path: str, problem: str) -> bool:
     return True
 
 
-def keep_only_chosen_full(chosen_path: str) -> bool:
-    # Agave loads the full archive with the highest slot found in the folder or in 'remote' (ties: any of them).
-    # Before reporting success, every other full archive with the same or a higher slot is moved aside,
-    # so the validator loads exactly the full snapshot chosen here.
+def keep_only_chosen_full(chosen_path: str, chosen_inc_path: str = None) -> bool:
+    # Agave loads the full archive with the highest slot found in the folder or in 'remote' (ties: any of them),
+    # then the incremental archive with the highest slot built on that full one.
+    # Before reporting success, every other archive the validator could pick instead is moved aside:
+    # full archives with the same or a higher slot, and incremental archives on the chosen base with the same or a
+    # higher slot than the chosen incremental (all of them if no incremental was chosen, e.g. with --slot).
+    # So the validator loads exactly the snapshot chosen here.
     if not chosen_path:
         return True
     chosen_slot = parse_full_slot('/' + os.path.basename(chosen_path))
+    chosen_inc_slot = parse_incremental_slots('/' + os.path.basename(chosen_inc_path))[1] if chosen_inc_path else 0
+    keep = {os.path.abspath(p) for p in (chosen_path, chosen_inc_path) if p}
     for folder in (SNAPSHOT_PATH, f'{SNAPSHOT_PATH}/remote'):
         if not os.path.isdir(folder):
             continue
         for name in sorted(os.listdir(folder)):
             local_path = f'{folder}/{name}'
+            if os.path.abspath(local_path) in keep or not os.path.isfile(local_path):
+                continue
             slot = parse_full_slot('/' + name)
-            if slot is None or slot < chosen_slot or not os.path.isfile(local_path):
+            inc = parse_incremental_slots('/' + name)
+            if slot is not None and slot >= chosen_slot:
+                problem = f'full snapshot at slot {slot}, the validator could load it instead of {os.path.basename(chosen_path)}'
+            elif inc is not None and inc[0] == chosen_slot and inc[1] >= chosen_inc_slot:
+                problem = f'incremental snapshot at slot {inc[1]}, the validator could load it instead of the chosen one'
+            else:
                 continue
-            if os.path.abspath(local_path) == os.path.abspath(chosen_path):
-                continue
-            if not move_aside(local_path, f'slot {slot}, the validator could load it instead of {os.path.basename(chosen_path)}'):
+            if not move_aside(local_path, problem):
                 return False
     return True
 
@@ -683,6 +693,11 @@ def main_worker():
 
         best_snapshot_node = {}
         num_of_rpc_to_check = 15
+        # The local full snapshot that was checked against a node (same name and size). It stays the answer for
+        # "nothing new" even if a full snapshot of another node is downloaded below and its incremental then fails.
+        local_full_path = FULL_LOCAL_SNAP_PATH
+        # full snapshots that are complete on disk: the checked local one and the ones downloaded in this attempt
+        fulls_on_disk = {FULL_LOCAL_SNAP_NAME} if FULL_LOCAL_SNAP_NAME else set()
 
         num_of_rpc_checked = 0
 
@@ -701,9 +716,9 @@ def main_worker():
 
             if rpc_node.get("nothing_new"):
                 # every node with a newer snapshot has been tried: the local full snapshot is the newest that fits
-                logger.info(f'No newer snapshot found. The local full snapshot {FULL_LOCAL_SNAP_PATH} fits the parameters'
+                logger.info(f'No newer snapshot found. The local full snapshot {local_full_path} fits the parameters'
                             f' (offered by {rpc_node["snapshot_address"]}) --> nothing to download')
-                return 0 if keep_only_chosen_full(FULL_LOCAL_SNAP_PATH) else 1
+                return 0 if keep_only_chosen_full(local_full_path) else 1
 
             logger.info(f'{i}\\{len(json_data["rpc_nodes"])} checking the speed {rpc_node}')
             if rpc_node["snapshot_address"] in unsuitable_servers:
@@ -725,9 +740,10 @@ def main_worker():
             else:
                 logger.info(f'Suitable snapshot server found: {rpc_node=} {down_speed_mb=}')
                 all_downloaded = True
+                chosen_inc = None
                 for path in reversed(rpc_node["files_to_download"]):
                     # do not download the full snapshot if exactly this archive (slot and hash) is already on disk and checked
-                    if str(path).startswith("/snapshot-") and path == FULL_LOCAL_SNAP_NAME:
+                    if str(path).startswith("/snapshot-") and path in fulls_on_disk:
                         continue
 
 
@@ -750,22 +766,26 @@ def main_worker():
                     if not download(url=best_snapshot_node):
                         all_downloaded = False
                         break
+                    if 'incremental' in path:
+                        chosen_inc = f'{SNAPSHOT_PATH}/{best_snapshot_node[best_snapshot_node.rfind("/") + 1:]}'
                     # the full snapshot is now on disk: other nodes with the same base need only the incremental one
                     if str(path).startswith("/snapshot-"):
-                        FULL_LOCAL_SNAP_SLOT = int(path.split("-")[1])
-                        FULL_LOCAL_SNAP_NAME = path
-                        FULL_LOCAL_SNAP_PATH = f'{SNAPSHOT_PATH}{path}'
+                        fulls_on_disk.add(path)
 
                 if all_downloaded:
-                    return 0 if keep_only_chosen_full(FULL_LOCAL_SNAP_PATH) else 1
+                    # the validator must load the full snapshot this node's files are built on:
+                    # the node's own full snapshot, or the checked local one for an incremental-only node
+                    node_full = [f for f in rpc_node["files_to_download"] if str(f).startswith("/snapshot-")]
+                    chosen_full = f'{SNAPSHOT_PATH}{node_full[0]}' if node_full else local_full_path
+                    return 0 if keep_only_chosen_full(chosen_full, chosen_inc) else 1
 
                 logger.error(f'Download from {rpc_node["snapshot_address"]} failed --> trying the next node')
                 unsuitable_servers.add(rpc_node["snapshot_address"])
 
-        if FULL_LOCAL_SNAP_SLOT and any(n.get("nothing_new") and not is_blacklisted(n["files_to_download"]) for n in json_data["rpc_nodes"]):
-            logger.info(f'No newer snapshot could be downloaded. The local full snapshot {FULL_LOCAL_SNAP_PATH}'
+        if local_full_path and any(n.get("nothing_new") and not is_blacklisted(n["files_to_download"]) for n in json_data["rpc_nodes"]):
+            logger.info(f'No newer snapshot could be downloaded. The local full snapshot {local_full_path}'
                         f' fits the parameters --> nothing to download')
-            return 0 if keep_only_chosen_full(FULL_LOCAL_SNAP_PATH) else 1
+            return 0 if keep_only_chosen_full(local_full_path) else 1
 
         logger.error(f'No snapshot was downloaded with the given parameters: {args.min_download_speed=}'
               f'\nTry restarting the script with --with_private_rpc'
@@ -781,7 +801,7 @@ def main_worker():
         return 1
 
 
-logger.info("Version: 0.4.5")
+logger.info("Version: 0.4.6")
 logger.info("https://github.com/nodtechee/solana-snapshotfinder (based on https://github.com/c29r3/solana-snapshot-finder)\n\n")
 logger.info(f'{RPC=}\n'
       f'{MAX_SNAPSHOT_AGE_IN_SLOTS=}\n'
