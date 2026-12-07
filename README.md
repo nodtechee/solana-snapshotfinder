@@ -60,7 +60,7 @@ Full list: `./venv/bin/python snapshot-finder.py --help`
 
 ## Exit codes
 
-* `0`: a fitting snapshot is in the folder (downloaded now, or your local one is already the newest)
+* `0`: the folder has a fitting snapshot and it is the one the validator will load. It was downloaded now, or it is your local file and a node serves the same file (same name and size). Any other archive the validator could pick instead is moved to `snapshot-finder-ignored/`. The finder does not unpack archives: the validator checks their contents when it loads them.
 * `1`: nothing found, or the folder is not writable
 * `2`: wrong options
 
@@ -76,7 +76,7 @@ Compared with the original 0.3.9:
 * One bad node, or one broken entry in the node list, no longer stops the search.
 * The full and incremental snapshots are checked to match each other.
 * `--slot` means exactly that slot.
-* If you have the full snapshot already, only the incremental one is downloaded.
+* If you have the full snapshot already (same name and size as on the node), only the incremental one is downloaded.
 * Stalled downloads give up after 60 seconds without data.
 * Real exit codes, clear error when the folder is not writable.
 * `--threads-count` works, Python 3.13 no longer crashes on exit.
