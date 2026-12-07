@@ -73,6 +73,9 @@ SORT_ORDER = args.sort_order
 BLACKLIST = str(args.blacklist).split(",")
 IP_BLACKLIST = str(args.ip_blacklist).split(",")
 FULL_LOCAL_SNAP_SLOT = 0
+# name as a node announces it ('/snapshot-<slot>-<hash>.tar.zst') and path of the local full snapshot in use
+FULL_LOCAL_SNAP_NAME = None
+FULL_LOCAL_SNAP_PATH = None
 # wget: give up on a stalled node after 60 s without data and 3 tries (defaults are 900 s and 20 tries;
 # Agave RPC nodes do not support HTTP Range, so every retry starts the file from the beginning)
 WGET_LIMITS = ['--tries=3', '--read-timeout=60']
@@ -250,15 +253,16 @@ def get_all_rpc_ips():
             # one bad entry (no address, unexpected format) must not stop the search over the whole list
             if not isinstance(node, dict):
                 continue
-            version = node.get("version")
+            version = node.get("version") if isinstance(node.get("version"), str) else None
+            rpc, gossip = node.get("rpc"), node.get("gossip")
             if (WILDCARD_VERSION is not None and version and WILDCARD_VERSION not in version) or \
                (SPECIFIC_VERSION is not None and version and version != SPECIFIC_VERSION):
                 DISCARDED_BY_VERSION += 1
                 continue
-            if node.get("rpc"):
-                rpc_ips.append(node["rpc"])
-            elif WITH_PRIVATE_RPC is True and node.get("gossip"):
-                gossip_ip = str(node["gossip"]).rsplit(":", 1)[0]
+            if isinstance(rpc, str) and rpc:
+                rpc_ips.append(rpc)
+            elif WITH_PRIVATE_RPC is True and isinstance(gossip, str) and gossip:
+                gossip_ip = gossip.rsplit(":", 1)[0]
                 rpc_ips.append(f'{gossip_ip}:8899')
 
         rpc_ips = list(set(rpc_ips))
@@ -319,19 +323,20 @@ def get_snapshot_slot(rpc_address: str):
                 reason = 'blacklist'
             elif not snapshot_slot_ok(slots[1], rpc_address):
                 reason = 'slot'
-            elif FULL_LOCAL_SNAP_SLOT == slots[0]:
-                json_data["rpc_nodes"].append({
-                    "snapshot_address": rpc_address,
-                    "slots_diff": current_slot - slots[1],
-                    "latency": latency,
-                    "files_to_download": [inc_location]
-                })
-                return
             else:
                 full = head_location(url)
                 if full is not None:
                     full_location, full_latency = full
                     # the incremental snapshot is usable only on top of the full snapshot it was built from
+                    if FULL_LOCAL_SNAP_NAME is not None and full_location == FULL_LOCAL_SNAP_NAME and slots[0] == FULL_LOCAL_SNAP_SLOT:
+                        # the node has exactly our local full snapshot (same slot and hash): only the incremental is needed
+                        json_data["rpc_nodes"].append({
+                            "snapshot_address": rpc_address,
+                            "slots_diff": current_slot - slots[1],
+                            "latency": latency,
+                            "files_to_download": [inc_location]
+                        })
+                        return
                     if full_latency > MAX_LATENCY:
                         # both files are downloaded from this node: the full answer must be fast enough too
                         reason = 'latency'
@@ -368,8 +373,8 @@ def get_snapshot_slot(rpc_address: str):
                     "slots_diff": current_slot - full_slot,
                     "latency": latency,
                     "files_to_download": [full_location],
-                    # the same full snapshot is already on disk: this node gives nothing new
-                    "nothing_new": full_slot == FULL_LOCAL_SNAP_SLOT,
+                    # the same full snapshot (slot and hash) is already on disk: this node gives nothing new
+                    "nothing_new": FULL_LOCAL_SNAP_NAME is not None and full_location == FULL_LOCAL_SNAP_NAME,
                 })
                 return
             else:
@@ -439,6 +444,70 @@ def refreshed_incremental_ok(location: str, checked_base: int, checked_slot: int
     return True
 
 
+def move_aside(local_path: str, problem: str) -> bool:
+    # Move an archive the validator must not load to IGNORED_DIR_NAME (never deleted, never overwriting another file).
+    # An archive from 'remote' goes to IGNORED_DIR_NAME/remote.
+    sub = 'remote/' if os.path.dirname(os.path.abspath(local_path)) == os.path.abspath(f'{SNAPSHOT_PATH}/remote') else ''
+    target_dir = f'{SNAPSHOT_PATH}/{IGNORED_DIR_NAME}/{sub}'.rstrip('/')
+    name = os.path.basename(local_path)
+    target = f'{target_dir}/{name}'
+    n = 1
+    while os.path.exists(target):
+        target = f'{target_dir}/{name}.{n}'
+        n += 1
+    try:
+        os.makedirs(target_dir, exist_ok=True)
+        os.rename(local_path, target)
+    except OSError as moveErr:
+        logger.error(f'Local archive {local_path} ({problem}) could be loaded by the validator, but it cannot be moved'
+                     f' to {target_dir}: {moveErr}. Move or delete it and start again')
+        return False
+    logger.warning(f'Local archive {local_path} ({problem}) --> moved to {target} so that the validator does not load it')
+    return True
+
+
+def keep_only_chosen_full(chosen_path: str) -> bool:
+    # Agave loads the full archive with the highest slot found in the folder or in 'remote' (ties: any of them).
+    # Before reporting success, every other full archive with the same or a higher slot is moved aside,
+    # so the validator loads exactly the full snapshot chosen here.
+    if not chosen_path:
+        return True
+    chosen_slot = parse_full_slot('/' + os.path.basename(chosen_path))
+    for folder in (SNAPSHOT_PATH, f'{SNAPSHOT_PATH}/remote'):
+        if not os.path.isdir(folder):
+            continue
+        for name in sorted(os.listdir(folder)):
+            local_path = f'{folder}/{name}'
+            slot = parse_full_slot('/' + name)
+            if slot is None or slot < chosen_slot or not os.path.isfile(local_path):
+                continue
+            if os.path.abspath(local_path) == os.path.abspath(chosen_path):
+                continue
+            if not move_aside(local_path, f'slot {slot}, the validator could load it instead of {os.path.basename(chosen_path)}'):
+                return False
+    return True
+
+
+def verify_local_full():
+    # The local full snapshot is used only if a node serves the same name (slot and hash) with the same size.
+    # True: same size, False: different size (damaged or cut-off copy), None: no node answered.
+    candidates = [n for n in json_data["rpc_nodes"] if incremental_only(n) or n.get("nothing_new")]
+    for rpc_node in candidates[:3]:
+        r = do_request(f'http://{rpc_node["snapshot_address"]}{FULL_LOCAL_SNAP_NAME}', method_='head', timeout_=3)
+        if isinstance(r, str) or r.status_code != 200:
+            continue
+        remote_size = str(r.headers.get('content-length', ''))
+        if not remote_size.isdigit():
+            continue
+        local_size = os.path.getsize(FULL_LOCAL_SNAP_PATH)
+        if int(remote_size) == local_size:
+            logger.info(f'Local full snapshot {FULL_LOCAL_SNAP_PATH} has the same size as on {rpc_node["snapshot_address"]} ({local_size} bytes)')
+            return True
+        logger.warning(f'Local full snapshot {FULL_LOCAL_SNAP_PATH} is {local_size} bytes, {rpc_node["snapshot_address"]} serves {remote_size} bytes')
+        return False
+    return None
+
+
 def scan_local_archives():
     # Full snapshots the validator would see --> [(slot, path)], highest first.
     # Agave loads the highest full archive in the folder (or in 'remote') whatever is inside it, so an empty or
@@ -455,15 +524,8 @@ def scan_local_archives():
                 continue
             problem = 'empty' if os.path.getsize(local_path) == 0 else 'blacklisted' if is_blacklisted(name) else None
             if problem:
-                ignored_dir = f'{SNAPSHOT_PATH}/{IGNORED_DIR_NAME}'
-                try:
-                    os.makedirs(ignored_dir, exist_ok=True)
-                    os.replace(local_path, f'{ignored_dir}/{name}')
-                except OSError as moveErr:
-                    logger.error(f'Local archive {local_path} is {problem} and the validator could load it, but it cannot be moved'
-                                 f' to {ignored_dir}: {moveErr}. Move or delete it and start again')
+                if not move_aside(local_path, problem):
                     return None
-                logger.warning(f'Local archive {local_path} is {problem} --> moved to {ignored_dir}/ so that the validator does not load it')
                 continue
             if full_slot is not None:
                 full_snapshots.append((full_slot, local_path))
@@ -538,49 +600,65 @@ def download(url: str):
 
 def main_worker():
     try:
-        global FULL_LOCAL_SNAP_SLOT
+        global FULL_LOCAL_SNAP_SLOT, FULL_LOCAL_SNAP_NAME, FULL_LOCAL_SNAP_PATH
         global DISCARDED_BY_ARCHIVE_TYPE, DISCARDED_BY_LATENCY, DISCARDED_BY_SLOT, DISCARDED_BY_VERSION
         global DISCARDED_BY_UNKNW_ERR, DISCARDED_BY_TIMEOUT, DISCARDED_BY_PAIR, DISCARDED_BY_BLACKLIST
-        # every attempt builds its list from scratch against the fresh current slot
-        json_data["rpc_nodes"] = []
         # a node that failed in a previous attempt (slow, dropped connection) gets another chance
         unsuitable_servers.clear()
-        DISCARDED_BY_ARCHIVE_TYPE = DISCARDED_BY_LATENCY = DISCARDED_BY_SLOT = DISCARDED_BY_VERSION = 0
-        DISCARDED_BY_UNKNW_ERR = DISCARDED_BY_TIMEOUT = DISCARDED_BY_PAIR = DISCARDED_BY_BLACKLIST = 0
         rpc_nodes = list(set(get_all_rpc_ips()))
         if len(rpc_nodes) == 0:
             logger.error('The list of RPC nodes is empty')
             return 1
-        global pbar
-        pbar = tqdm(total=len(rpc_nodes))
         logger.info(f'RPC servers in total: {len(rpc_nodes)} | Current slot number: {current_slot}\n')
 
         # Search for full local snapshots.
-        # If such a snapshot is found and it is not too old, then the script will try to find and download an incremental snapshot
-        # The slot is kept as int: it is compared with the int slot taken from the node's incremental snapshot name.
-        FULL_LOCAL_SNAP_SLOT = 0
+        # If such a snapshot is found, the script tries to download only an incremental snapshot on top of it,
+        # but only after a node has confirmed the same name (slot and hash) and the same size.
+        FULL_LOCAL_SNAP_SLOT, FULL_LOCAL_SNAP_NAME, FULL_LOCAL_SNAP_PATH = 0, None, None
         FULL_LOCAL_SNAPSHOTS = scan_local_archives()
         if FULL_LOCAL_SNAPSHOTS is None:
             return 1
         if len(FULL_LOCAL_SNAPSHOTS) > 0:
-            FULL_LOCAL_SNAP_SLOT, full_local_path = FULL_LOCAL_SNAPSHOTS[0]
-            logger.info(f'Found full local snapshot {full_local_path} | {FULL_LOCAL_SNAP_SLOT=}')
+            FULL_LOCAL_SNAP_SLOT, FULL_LOCAL_SNAP_PATH = FULL_LOCAL_SNAPSHOTS[0]
+            FULL_LOCAL_SNAP_NAME = '/' + os.path.basename(FULL_LOCAL_SNAP_PATH)
+            logger.info(f'Found full local snapshot {FULL_LOCAL_SNAP_PATH} | {FULL_LOCAL_SNAP_SLOT=}')
 
         else:
             logger.info(f'Can\'t find any full local snapshots in this path {SNAPSHOT_PATH} --> the search will be carried out on full snapshots')
 
-        print(f'Searching information about snapshots on all found RPCs')
-        pool = ThreadPool(max(1, min(THREADS_COUNT, len(rpc_nodes))))
-        pool.map(get_snapshot_slot, rpc_nodes)
-        pool.close()
-        pool.join()
-        # close the progress bar explicitly: on Python 3.13 its destructor crashed the interpreter at exit
-        pbar.close()
-        logger.info(f'Found suitable RPCs: {len(json_data["rpc_nodes"])}')
-        logger.info(f'The following information shows for what reason and how many RPCs were skipped.'
-        f'Timeout most probably mean, that node RPC port does not respond (port is closed)\n'
-        f'{DISCARDED_BY_ARCHIVE_TYPE=} | {DISCARDED_BY_LATENCY=} |'
-        f' {DISCARDED_BY_SLOT=} | {DISCARDED_BY_PAIR=} | {DISCARDED_BY_BLACKLIST=} | {DISCARDED_BY_VERSION=} | {DISCARDED_BY_TIMEOUT=} | {DISCARDED_BY_UNKNW_ERR=}')
+        # a second pass is made only if the local full snapshot turned out to be unusable
+        for scan_pass in (1, 2):
+            # every pass builds its list from scratch against the fresh current slot
+            json_data["rpc_nodes"] = []
+            DISCARDED_BY_ARCHIVE_TYPE = DISCARDED_BY_LATENCY = DISCARDED_BY_SLOT = DISCARDED_BY_VERSION = 0
+            DISCARDED_BY_UNKNW_ERR = DISCARDED_BY_TIMEOUT = DISCARDED_BY_PAIR = DISCARDED_BY_BLACKLIST = 0
+            global pbar
+            pbar = tqdm(total=len(rpc_nodes))
+            print(f'Searching information about snapshots on all found RPCs')
+            pool = ThreadPool(max(1, min(THREADS_COUNT, len(rpc_nodes))))
+            pool.map(get_snapshot_slot, rpc_nodes)
+            pool.close()
+            pool.join()
+            # close the progress bar explicitly: on Python 3.13 its destructor crashed the interpreter at exit
+            pbar.close()
+            logger.info(f'Found suitable RPCs: {len(json_data["rpc_nodes"])}')
+            logger.info(f'The following information shows for what reason and how many RPCs were skipped.'
+            f'Timeout most probably mean, that node RPC port does not respond (port is closed)\n'
+            f'{DISCARDED_BY_ARCHIVE_TYPE=} | {DISCARDED_BY_LATENCY=} |'
+            f' {DISCARDED_BY_SLOT=} | {DISCARDED_BY_PAIR=} | {DISCARDED_BY_BLACKLIST=} | {DISCARDED_BY_VERSION=} | {DISCARDED_BY_TIMEOUT=} | {DISCARDED_BY_UNKNW_ERR=}')
+
+            if FULL_LOCAL_SNAP_NAME is None or not any(incremental_only(n) or n.get("nothing_new") for n in json_data["rpc_nodes"]):
+                break
+            local_ok = verify_local_full()
+            if local_ok:
+                break
+            if local_ok is False:
+                if not move_aside(FULL_LOCAL_SNAP_PATH, 'size differs from the same archive on the node: damaged or cut off'):
+                    return 1
+            else:
+                logger.warning(f'No node confirmed the size of {FULL_LOCAL_SNAP_PATH} --> it is not used')
+            FULL_LOCAL_SNAP_SLOT, FULL_LOCAL_SNAP_NAME, FULL_LOCAL_SNAP_PATH = 0, None, None
+            logger.info('Searching again without the local full snapshot')
 
         if len(json_data["rpc_nodes"]) == 0:
             logger.info(f'No snapshot nodes were found matching the given parameters: {args.max_snapshot_age=}')
@@ -623,9 +701,9 @@ def main_worker():
 
             if rpc_node.get("nothing_new"):
                 # every node with a newer snapshot has been tried: the local full snapshot is the newest that fits
-                logger.info(f'No newer snapshot found. The local full snapshot at slot {FULL_LOCAL_SNAP_SLOT} fits the parameters'
+                logger.info(f'No newer snapshot found. The local full snapshot {FULL_LOCAL_SNAP_PATH} fits the parameters'
                             f' (offered by {rpc_node["snapshot_address"]}) --> nothing to download')
-                return 0
+                return 0 if keep_only_chosen_full(FULL_LOCAL_SNAP_PATH) else 1
 
             logger.info(f'{i}\\{len(json_data["rpc_nodes"])} checking the speed {rpc_node}')
             if rpc_node["snapshot_address"] in unsuitable_servers:
@@ -648,11 +726,9 @@ def main_worker():
                 logger.info(f'Suitable snapshot server found: {rpc_node=} {down_speed_mb=}')
                 all_downloaded = True
                 for path in reversed(rpc_node["files_to_download"]):
-                    # do not download full snapshot if it already exists locally
-                    if str(path).startswith("/snapshot-"):
-                        full_snap_slot__ = int(path.split("-")[1])
-                        if full_snap_slot__ == FULL_LOCAL_SNAP_SLOT:
-                            continue
+                    # do not download the full snapshot if exactly this archive (slot and hash) is already on disk and checked
+                    if str(path).startswith("/snapshot-") and path == FULL_LOCAL_SNAP_NAME:
+                        continue
 
 
                     if 'incremental' in path:
@@ -677,17 +753,19 @@ def main_worker():
                     # the full snapshot is now on disk: other nodes with the same base need only the incremental one
                     if str(path).startswith("/snapshot-"):
                         FULL_LOCAL_SNAP_SLOT = int(path.split("-")[1])
+                        FULL_LOCAL_SNAP_NAME = path
+                        FULL_LOCAL_SNAP_PATH = f'{SNAPSHOT_PATH}{path}'
 
                 if all_downloaded:
-                    return 0
+                    return 0 if keep_only_chosen_full(FULL_LOCAL_SNAP_PATH) else 1
 
                 logger.error(f'Download from {rpc_node["snapshot_address"]} failed --> trying the next node')
                 unsuitable_servers.add(rpc_node["snapshot_address"])
 
         if FULL_LOCAL_SNAP_SLOT and any(n.get("nothing_new") and not is_blacklisted(n["files_to_download"]) for n in json_data["rpc_nodes"]):
-            logger.info(f'No newer snapshot could be downloaded. The local full snapshot at slot {FULL_LOCAL_SNAP_SLOT}'
+            logger.info(f'No newer snapshot could be downloaded. The local full snapshot {FULL_LOCAL_SNAP_PATH}'
                         f' fits the parameters --> nothing to download')
-            return 0
+            return 0 if keep_only_chosen_full(FULL_LOCAL_SNAP_PATH) else 1
 
         logger.error(f'No snapshot was downloaded with the given parameters: {args.min_download_speed=}'
               f'\nTry restarting the script with --with_private_rpc'
@@ -703,7 +781,7 @@ def main_worker():
         return 1
 
 
-logger.info("Version: 0.4.4")
+logger.info("Version: 0.4.5")
 logger.info("https://github.com/nodtechee/solana-snapshotfinder (based on https://github.com/c29r3/solana-snapshot-finder)\n\n")
 logger.info(f'{RPC=}\n'
       f'{MAX_SNAPSHOT_AGE_IN_SLOTS=}\n'
