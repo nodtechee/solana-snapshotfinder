@@ -75,7 +75,7 @@ Compared with the original 0.3.9:
 * Empty or blacklisted archives in the folder are moved to `snapshot-finder-ignored/`, so the validator cannot load them by mistake.
 * One bad node, or one broken entry in the node list, no longer stops the search.
 * The full and incremental snapshots are checked to match each other.
-* `--slot` means exactly that slot.
+* `--slot` means exactly that slot, and the validator gets exactly that slot (newer leftover archives are moved aside).
 * If you have the full snapshot already (same name and size as on the node), only the incremental one is downloaded.
 * Stalled downloads give up after 60 seconds without data.
 * Real exit codes, clear error when the folder is not writable.
